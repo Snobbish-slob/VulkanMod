@@ -23,6 +23,7 @@ import net.vulkanmod.vulkan.framebuffer.Framebuffer;
 import net.vulkanmod.vulkan.memory.buffer.StagingBuffer;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Vector4f;
 import org.joml.Vector4fc;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -63,7 +64,13 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     private final Long2ObjectOpenHashMap<IntArrayList> batchImageWrites = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<LongArrayList> batchBufferReads = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<IntArrayList> batchImageReads = new Long2ObjectOpenHashMap<>();
-    private final Runnable preSubmitHook = this::flushTransfers;
+    private final Runnable preSubmitHook = () -> {
+        this.flushPendingClears();
+        this.flushTransfers();
+    };
+
+    // Clears are deferred so they can become the clear of the next render pass on the texture
+    private final ObjectArrayList<VkGpuTexture> pendingClears = new ObjectArrayList<>();
 
     // Scratch buffers shared by the render passes of this encoder (passes never overlap)
     private final ByteBuffer passPushConstants = MemoryUtil.memAlloc(VkRenderPass.MAX_PUSH_CONSTANTS);
@@ -160,8 +167,25 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                                              .setSize(width, height)
                                              .build();
 
-        boolean clearColor = colorAttachment != null && colorAttachment.clearValue().isPresent();
-        boolean clearDepth = depthAttachment != null && depthAttachment.clearValue().isPresent();
+        // A deferred clear of an attachment becomes this pass's clear when the pass covers the
+        // whole texture; any other deferred clear is recorded before the pass begins, since the
+        // pass may sample that texture
+        RenderPass.RenderArea passArea = descriptor.renderArea();
+        boolean fullArea = passArea.x() == 0 && passArea.y() == 0 && passArea.width() == width && passArea.height() == height;
+
+        Vector4f foldedClearColor = null;
+        double foldedClearDepth = Double.NaN;
+        if (fullArea && colorView != null) {
+            foldedClearColor = colorView.texture().takePendingClearColor();
+        }
+        if (fullArea && depthView != null) {
+            foldedClearDepth = depthView.texture().takePendingClearDepth();
+        }
+
+        flushPendingClears();
+
+        boolean clearColor = colorAttachment != null && (colorAttachment.clearValue().isPresent() || foldedClearColor != null);
+        boolean clearDepth = depthAttachment != null && (depthAttachment.clearValue().isPresent() || !Double.isNaN(foldedClearDepth));
 
         net.vulkanmod.vulkan.framebuffer.RenderPass renderPass = getRenderPass(
                 colorImage != null ? colorImage.format : VK_FORMAT_UNDEFINED,
@@ -173,12 +197,14 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         net.vulkanmod.vulkan.framebuffer.RenderPass.BeginInfo beginInfo = new net.vulkanmod.vulkan.framebuffer.RenderPass.BeginInfo()
                 .setArea(renderArea.x(), renderArea.y(), renderArea.width(), renderArea.height());
 
+        // A clear requested by the pass itself happens after the deferred one, so it wins
         if (clearColor) {
-            Vector4fc color = colorAttachment.clearValue().get();
+            Vector4fc color = colorAttachment.clearValue().isPresent() ? colorAttachment.clearValue().get() : foldedClearColor;
             beginInfo.setClearColor(color.x(), color.y(), color.z(), color.w());
         }
         if (clearDepth) {
-            beginInfo.setClearDepth((float) depthAttachment.clearValue().getAsDouble());
+            double depth = depthAttachment.clearValue().isPresent() ? depthAttachment.clearValue().getAsDouble() : foldedClearDepth;
+            beginInfo.setClearDepth((float) depth);
         }
 
         flushTransfers();
@@ -245,25 +271,89 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         vkCmdClearDepthStencilImage(commandBuffer, image.getId(), image.getCurrentLayout(), clearValue, range);
     }
 
-    @Override
-    public void clearColorTexture(GpuTexture colorTexture, Vector4fc clearColor) {
-        checkNotInRenderPass();
+    /**
+     * Only single-level textures are deferred: a render pass clear covers one mip level and
+     * layer, while a texture clear covers all of them.
+     */
+    private static boolean canDeferClear(VkGpuTexture texture) {
+        VulkanImage image = texture.getVulkanImage();
+        return image.mipLevels == 1 && image.arrayLayers == 1;
+    }
+
+    private void addPendingClear(VkGpuTexture texture) {
+        if (!this.pendingClears.contains(texture)) {
+            this.pendingClears.add(texture);
+        }
+    }
+
+    private void clearColor(VkGpuTexture texture, Vector4fc clearColor) {
+        if (canDeferClear(texture)) {
+            texture.setPendingClearColor(clearColor);
+            addPendingClear(texture);
+            return;
+        }
+
+        try (MemoryStack stack = stackPush()) {
+            clearColorImage(stack, commandBuffer(), texture.getVulkanImage(), clearColor);
+        }
+    }
+
+    private void clearDepth(VkGpuTexture texture, double clearDepth) {
+        if (canDeferClear(texture)) {
+            texture.setPendingClearDepth(clearDepth);
+            addPendingClear(texture);
+            return;
+        }
+
+        try (MemoryStack stack = stackPush()) {
+            clearDepthImage(stack, commandBuffer(), texture.getVulkanImage(), clearDepth);
+        }
+    }
+
+    /**
+     * Records every deferred clear. Called before anything that could read or write a texture
+     * outside a render pass that absorbs its clear: other render passes (which may sample it),
+     * copies, the swapchain blit and the end of the frame.
+     */
+    public void flushPendingClears() {
+        if (this.pendingClears.isEmpty()) {
+            return;
+        }
+
         VkCommandBuffer commandBuffer = commandBuffer();
 
         try (MemoryStack stack = stackPush()) {
-            clearColorImage(stack, commandBuffer, ((VkGpuTexture) colorTexture).getVulkanImage(), clearColor);
+            for (VkGpuTexture texture : this.pendingClears) {
+                Vector4f color = texture.takePendingClearColor();
+                double depth = texture.takePendingClearDepth();
+
+                if (texture.isClosed()) {
+                    continue;
+                }
+
+                if (color != null) {
+                    clearColorImage(stack, commandBuffer, texture.getVulkanImage(), color);
+                }
+                if (!Double.isNaN(depth)) {
+                    clearDepthImage(stack, commandBuffer, texture.getVulkanImage(), depth);
+                }
+            }
         }
+
+        this.pendingClears.clear();
+    }
+
+    @Override
+    public void clearColorTexture(GpuTexture colorTexture, Vector4fc clearColor) {
+        checkNotInRenderPass();
+        clearColor((VkGpuTexture) colorTexture, clearColor);
     }
 
     @Override
     public void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc clearColor, GpuTexture depthTexture, double clearDepth) {
         checkNotInRenderPass();
-        VkCommandBuffer commandBuffer = commandBuffer();
-
-        try (MemoryStack stack = stackPush()) {
-            clearColorImage(stack, commandBuffer, ((VkGpuTexture) colorTexture).getVulkanImage(), clearColor);
-            clearDepthImage(stack, commandBuffer, ((VkGpuTexture) depthTexture).getVulkanImage(), clearDepth);
-        }
+        clearColor((VkGpuTexture) colorTexture, clearColor);
+        clearDepth((VkGpuTexture) depthTexture, clearDepth);
     }
 
     @Override
@@ -271,6 +361,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                                            int regionX, int regionY, int regionWidth, int regionHeight, int mipLevel) {
         checkNotInRenderPass();
         this.renderer.ensureRecording();
+        flushPendingClears();
         flushTransfers();
 
         VulkanImage colorImage = ((VkGpuTexture) colorTexture).getVulkanImage();
@@ -303,11 +394,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     @Override
     public void clearDepthTexture(GpuTexture depthTexture, double clearDepth) {
         checkNotInRenderPass();
-        VkCommandBuffer commandBuffer = commandBuffer();
-
-        try (MemoryStack stack = stackPush()) {
-            clearDepthImage(stack, commandBuffer, ((VkGpuTexture) depthTexture).getVulkanImage(), clearDepth);
-        }
+        clearDepth((VkGpuTexture) depthTexture, clearDepth);
     }
 
     // Buffer and texture transfers
@@ -624,6 +711,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     @Override
     public void writeToTexture(GpuTexture destination, ByteBuffer source, int mipLevel, int depthOrLayer, int destX, int destY, int width, int height) {
         checkNotInRenderPass();
+        flushPendingClears();
         VkCommandBuffer commandBuffer = commandBuffer();
 
         VulkanImage image = ((VkGpuTexture) destination).getVulkanImage();
@@ -650,6 +738,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                                     GpuTexture destination, int destinationX, int destinationY, int copyWidth, int copyHeight,
                                     int mipLevel, int arrayLayer) {
         checkNotInRenderPass();
+        flushPendingClears();
         VkCommandBuffer commandBuffer = commandBuffer();
 
         VulkanImage image = ((VkGpuTexture) destination).getVulkanImage();
@@ -677,6 +766,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, Runnable callback, int mipLevel,
                                     int x, int y, int width, int height) {
         checkNotInRenderPass();
+        flushPendingClears();
         VkCommandBuffer commandBuffer = commandBuffer();
         flushTransfers();
 
@@ -719,6 +809,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     public void copyTextureToTexture(GpuTexture source, GpuTexture destination, int mipLevel, int destX, int destY,
                                      int sourceX, int sourceY, int width, int height) {
         checkNotInRenderPass();
+        flushPendingClears();
         VkCommandBuffer commandBuffer = commandBuffer();
 
         VulkanImage srcImage = ((VkGpuTexture) source).getVulkanImage();

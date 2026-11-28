@@ -1,14 +1,15 @@
 package net.vulkanmod.render.engine;
 
+import org.joml.Vector4fc;
+import org.joml.Vector4f;
+import org.jetbrains.annotations.Nullable;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 
 /**
- * Backend texture: wraps a {@link VulkanImage}.
- * <p>
- * Images rest in {@code SHADER_READ_ONLY_OPTIMAL} layout whenever they are not being written to,
- * so they can be bound as samplers at any time without an explicit transition.
+ * Backend texture: wraps a {@link VulkanImage}, which stays in the general layout for its whole
+ * life (see {@link VulkanImage#useFixedGeneralLayout()}).
  */
 public class VkGpuTexture implements GpuTexture {
     private final String label;
@@ -23,6 +24,10 @@ public class VkGpuTexture implements GpuTexture {
 
     private int views;
     private boolean closed;
+
+    // Full-texture clear requested but not recorded yet (see VkCommandEncoder#flushPendingClears)
+    @Nullable private Vector4f pendingClearColor;
+    private double pendingClearDepth = Double.NaN;
 
     public VkGpuTexture(String label, int usage, GpuFormat format, int width, int height, int depthOrLayers, int mipLevels,
                         VulkanImage image, boolean ownsImage) {
@@ -94,6 +99,30 @@ public class VkGpuTexture implements GpuTexture {
 
     public int getVkFormat() {
         return this.image.format;
+    }
+
+    void setPendingClearColor(Vector4fc color) {
+        this.pendingClearColor = new Vector4f(color);
+    }
+
+    void setPendingClearDepth(double depth) {
+        this.pendingClearDepth = depth;
+    }
+
+    @Nullable
+    Vector4f takePendingClearColor() {
+        Vector4f color = this.pendingClearColor;
+        this.pendingClearColor = null;
+        return color;
+    }
+
+    /**
+     * @return the pending depth clear value, or NaN if there is none
+     */
+    double takePendingClearDepth() {
+        double depth = this.pendingClearDepth;
+        this.pendingClearDepth = Double.NaN;
+        return depth;
     }
 
     void addView() {
