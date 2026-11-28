@@ -220,9 +220,36 @@ public class VkRenderPipeline implements BackendRenderPipeline {
     }
 
     /**
-     * Returns the pipeline object compatible with the given attachment formats (0 = no attachment).
+     * Creates the pipeline object for the attachments it will most likely be drawn with, so its
+     * first draw doesn't stall on a compile. Called while the game loads its shaders, usually on
+     * a worker thread. The game declares each pipeline's color format; the depth format is a
+     * guess: the main render target uses 32-bit float depth, and nearly every pipeline that tests
+     * depth or writes RGBA8 color draws into it. A wrong guess only costs one unused compile, and
+     * the variant actually needed is still created on first use.
      */
-    public long getHandle(int colorFormat, int depthFormat) {
+    public void precompile() {
+        List<ColorTargetState> colorTargets = this.createInfo.colorTargetStates();
+        int colorFormat = colorTargets.isEmpty() ? VK_FORMAT_UNDEFINED : VkConst.vkFormat(colorTargets.get(0).format());
+
+        boolean likelyMainTarget = this.createInfo.depthStencilState() != null || colorFormat == VK_FORMAT_R8G8B8A8_UNORM;
+        int depthFormat = likelyMainTarget ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
+
+        if (colorFormat == VK_FORMAT_UNDEFINED && depthFormat == VK_FORMAT_UNDEFINED) {
+            return;
+        }
+
+        try {
+            getHandle(colorFormat, depthFormat);
+        } catch (RuntimeException e) {
+            LOGGER.warn("Couldn't precompile pipeline {}; it will be compiled on first use", this.name, e);
+        }
+    }
+
+    /**
+     * Returns the pipeline object compatible with the given attachment formats (0 = no attachment).
+     * Synchronized because {@link #precompile()} runs on loader threads.
+     */
+    public synchronized long getHandle(int colorFormat, int depthFormat) {
         long key = ((long) colorFormat << 32) | (depthFormat & 0xFFFFFFFFL);
 
         long handle = this.pipelines.get(key);
@@ -504,7 +531,7 @@ public class VkRenderPipeline implements BackendRenderPipeline {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (this.closed) {
             return;
         }

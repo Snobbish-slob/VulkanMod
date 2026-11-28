@@ -178,6 +178,7 @@ public class VkGpuDevice implements GpuDeviceBackend {
     public BackendRenderPipeline.Pending compilePipeline(BackendRenderPipeline.CreateInfo pipelineCreateInfo) {
         try {
             VkRenderPipeline pipeline = new VkRenderPipeline(pipelineCreateInfo);
+            pipeline.precompile();
             return () -> pipeline;
         } catch (Exception e) {
             LOGGER.error("Couldn't compile pipeline ({})", pipelineCreateInfo.name(), e);
