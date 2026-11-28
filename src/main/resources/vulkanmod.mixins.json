@@ -14,6 +14,7 @@
     "chunk.FrustumMixin",
     "chunk.LevelExtractorM",
     "chunk.LevelRendererMixin",
+    "chunk.SectionBufferBuilderPoolM",
     "chunk.VisibilitySetMixin",
 
     "debug.crash_report.SystemReportM",
