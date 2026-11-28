@@ -14,6 +14,7 @@ import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.shader.Pipeline;
 import org.lwjgl.system.MemoryStack;
@@ -86,6 +87,7 @@ public class VkRenderPipeline implements BackendRenderPipeline {
     private final int[] descriptorTypes;
     private final int[] uniformDynamicOffsetIndex;
     private final int dynamicOffsetCount;
+    private final boolean usesPushDescriptors;
     private final int[] texelFormats;
 
     private final long descriptorSetLayout;
@@ -107,6 +109,11 @@ public class VkRenderPipeline implements BackendRenderPipeline {
 
         List<BindGroupLayout.UniformDescription> uniforms = createInfo.uniforms();
         this.uniformCount = uniforms.size();
+
+        // Push descriptor layouts can't hold dynamic uniform buffers, so those become plain uniform
+        // buffers whose offset is part of each push
+        this.usesPushDescriptors = DeviceManager.pushDescriptors
+                                   && this.uniformCount > 0 && this.uniformCount <= DeviceManager.maxPushDescriptors;
         this.descriptorTypes = new int[this.uniformCount];
         this.uniformDynamicOffsetIndex = new int[this.uniformCount];
         this.texelFormats = new int[this.uniformCount];
@@ -115,8 +122,12 @@ public class VkRenderPipeline implements BackendRenderPipeline {
         int dynamicOffsets = 0;
         for (int i = 0; i < this.uniformCount; i++) {
             BindGroupLayout.UniformDescription uniform = uniforms.get(i);
-            this.descriptorTypes[i] = VkConst.descriptorType(uniform.type());
-            this.uniformDynamicOffsetIndex[i] = uniform.type() == UniformType.UNIFORM_BUFFER ? dynamicOffsets++ : -1;
+            int descriptorType = VkConst.descriptorType(uniform.type());
+            if (this.usesPushDescriptors && descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            }
+            this.descriptorTypes[i] = descriptorType;
+            this.uniformDynamicOffsetIndex[i] = descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? dynamicOffsets++ : -1;
             this.texelFormats[i] = uniform.gpuFormat() != null ? VkConst.vkFormat(uniform.gpuFormat()) : 0;
         }
         this.dynamicOffsetCount = dynamicOffsets;
@@ -187,6 +198,9 @@ public class VkRenderPipeline implements BackendRenderPipeline {
             VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack);
             layoutInfo.sType$Default();
             layoutInfo.pBindings(bindings);
+            if (this.usesPushDescriptors) {
+                layoutInfo.flags(KHRPushDescriptor.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+            }
 
             LongBuffer pLayout = stack.mallocLong(1);
             Vulkan.checkResult(vkCreateDescriptorSetLayout(Vulkan.getVkDevice(), layoutInfo, null, pLayout),
@@ -511,6 +525,13 @@ public class VkRenderPipeline implements BackendRenderPipeline {
 
     public int getDynamicOffsetIndex(int binding) {
         return this.uniformDynamicOffsetIndex[binding];
+    }
+
+    /**
+     * Whether resources are bound with vkCmdPushDescriptorSetKHR instead of descriptor sets.
+     */
+    public boolean usesPushDescriptors() {
+        return this.usesPushDescriptors;
     }
 
     public int getDynamicOffsetCount() {

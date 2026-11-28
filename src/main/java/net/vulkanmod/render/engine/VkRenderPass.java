@@ -51,6 +51,8 @@ public class VkRenderPass implements RenderPassBackend {
     @Nullable private VkRenderPipeline pipeline;
     private Object[] uniformValues = new Object[0];
     private long[] boundKeys = new long[0];
+    // Per binding: resource handle, size or sampler, buffer offset; as last pushed
+    private long[] pushedKeys = new long[0];
     private boolean descriptorsDirty;
     private boolean uniformsDirty;
     private long currentSet;
@@ -134,6 +136,8 @@ public class VkRenderPass implements RenderPassBackend {
         this.uniformValues = new Object[uniformCount];
         this.boundKeys = new long[uniformCount * 2];
         Arrays.fill(this.boundKeys, Long.MIN_VALUE);
+        this.pushedKeys = new long[vkPipeline.usesPushDescriptors() ? uniformCount * 3 : 0];
+        Arrays.fill(this.pushedKeys, Long.MIN_VALUE);
 
         // The attachment formats don't change within a pass, so the pipeline handle is resolved once
         this.pipelineHandle = vkPipeline.getHandle(this.vkRenderPass.getColorFormat(), this.vkRenderPass.getDepthFormat());
@@ -304,6 +308,12 @@ public class VkRenderPass implements RenderPassBackend {
             return;
         }
 
+        if (this.pipeline.usesPushDescriptors()) {
+            pushDescriptors(uniformCount);
+            this.descriptorsDirty = false;
+            return;
+        }
+
         boolean needsNewSet = this.descriptorsDirty || this.currentSet == 0L;
 
         // Check whether the bound resources changed (dynamic offsets alone don't need a new set)
@@ -382,7 +392,42 @@ public class VkRenderPass implements RenderPassBackend {
         return 0L;
     }
 
+    /**
+     * Pushes the bindings unless every one of them, buffer offsets included, matches the last
+     * push. descriptorsDirty forces a push after a pipeline change or a command buffer restart.
+     */
+    private void pushDescriptors(int uniformCount) {
+        boolean changed = this.descriptorsDirty;
+
+        for (int i = 0; i < uniformCount; i++) {
+            long handle = bindingKey(i, false);
+            long extra = bindingKey(i, true);
+            long offset = this.uniformValues[i] instanceof GpuBufferSlice slice ? slice.offset() : 0L;
+
+            int base = i * 3;
+            if (this.pushedKeys[base] != handle || this.pushedKeys[base + 1] != extra || this.pushedKeys[base + 2] != offset) {
+                this.pushedKeys[base] = handle;
+                this.pushedKeys[base + 1] = extra;
+                this.pushedKeys[base + 2] = offset;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            try (MemoryStack stack = stackPush()) {
+                writeDescriptors(stack, uniformCount, true);
+            }
+        }
+    }
+
     private void writeDescriptorSet(MemoryStack stack, int uniformCount) {
+        writeDescriptors(stack, uniformCount, false);
+    }
+
+    /**
+     * Writes the bindings into the current descriptor set, or pushes them when {@code push}.
+     */
+    private void writeDescriptors(MemoryStack stack, int uniformCount, boolean push) {
         VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(uniformCount, stack);
         int writeCount = 0;
 
@@ -396,21 +441,22 @@ public class VkRenderPass implements RenderPassBackend {
             int descriptorType = this.pipeline.getDescriptorType(i);
             VkWriteDescriptorSet write = writes.get(writeCount);
             write.sType$Default();
-            write.dstSet(this.currentSet);
+            write.dstSet(push ? 0L : this.currentSet);
             write.dstBinding(i);
             write.dstArrayElement(0);
             write.descriptorType(descriptorType);
             write.descriptorCount(1);
 
             switch (descriptorType) {
-                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC -> {
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER -> {
                     if (!(value instanceof GpuBufferSlice slice)) {
                         continue;
                     }
 
+                    // Dynamic buffers get their offset at bind time; plain ones (push path) carry it
                     VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
                     bufferInfo.buffer(((VkGpuBuffer) slice.buffer()).getId());
-                    bufferInfo.offset(0L);
+                    bufferInfo.offset(descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? slice.offset() : 0L);
                     bufferInfo.range(slice.length());
                     write.pBufferInfo(bufferInfo);
                 }
@@ -446,7 +492,14 @@ public class VkRenderPass implements RenderPassBackend {
 
         if (writeCount > 0) {
             writes.limit(writeCount);
-            vkUpdateDescriptorSets(Vulkan.getVkDevice(), writes, null);
+
+            if (push) {
+                KHRPushDescriptor.vkCmdPushDescriptorSetKHR(commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                            this.pipeline.getLayout(), 0, writes);
+            }
+            else {
+                vkUpdateDescriptorSets(Vulkan.getVkDevice(), writes, null);
+            }
         }
     }
 

@@ -44,6 +44,8 @@ public abstract class DeviceManager {
     public static boolean fillModeNonSolid = false;
     public static boolean drawIndirectFirstInstance = false;
     public static boolean shaderDrawParameters = false;
+    public static boolean pushDescriptors = false;
+    public static int maxPushDescriptors = 0;
 
     static GraphicsQueue graphicsQueue;
     static PresentQueue presentQueue;
@@ -250,6 +252,26 @@ public abstract class DeviceManager {
 
             if (device.hasExtension("VK_EXT_multi_draw")) {
                 enabledExtensions.add("VK_EXT_multi_draw");
+            }
+
+            // Push descriptors let the backend bind resources without allocating descriptor sets
+            pushDescriptors = false;
+            maxPushDescriptors = 0;
+            if (device.hasExtension(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+                VkPhysicalDevicePushDescriptorPropertiesKHR pushProperties = VkPhysicalDevicePushDescriptorPropertiesKHR.calloc(stack);
+                pushProperties.sType$Default();
+
+                VkPhysicalDeviceProperties2 properties2 = VkPhysicalDeviceProperties2.calloc(stack);
+                properties2.sType$Default();
+                properties2.pNext(pushProperties.address());
+
+                VK11.vkGetPhysicalDeviceProperties2(physicalDevice, properties2);
+
+                maxPushDescriptors = pushProperties.maxPushDescriptors();
+                if (maxPushDescriptors > 0) {
+                    enabledExtensions.add(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+                    pushDescriptors = true;
+                }
             }
 
             createInfo.ppEnabledExtensionNames(asPointerBuffer(enabledExtensions));
