@@ -218,7 +218,7 @@ public class VkGpuSurface implements GpuSurfaceBackend, Renderer.FrameListener {
                 .baseArrayLayer(0)
                 .layerCount(1);
 
-            vkCmdBlitImage(commandBuffer, srcImage.getId(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            vkCmdBlitImage(commandBuffer, srcImage.getId(), srcImage.getCurrentLayout(),
                            dstImage.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_NEAREST);
 
             dstImage.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);

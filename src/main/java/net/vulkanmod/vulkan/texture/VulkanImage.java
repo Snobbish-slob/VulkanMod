@@ -52,6 +52,11 @@ public class VulkanImage {
 
     private int currentLayout;
 
+    // Images owned by the GPU backend stay in VK_IMAGE_LAYOUT_GENERAL for their whole life, like
+    // the game's own Vulkan backend does; layout transitions on them are skipped and ordering is
+    // provided by memory barriers at render pass and transfer boundaries instead
+    private boolean fixedLayout;
+
     // Used for already allocated images e.g. swap chain images
     public VulkanImage(String name, long id, int format, int mipLevels, int width, int height, int formatSize, int usage, long imageView) {
         this.id = id;
@@ -259,7 +264,7 @@ public class VulkanImage {
 
             final int srcOffset = (int) (stagingBuffer.getOffset());
 
-            ImageUtil.copyBufferToImageCmd(stack, commandBuffer, bufferId, this.id,
+            ImageUtil.copyBufferToImageCmd(stack, commandBuffer, bufferId, this.id, this.currentLayout,
                                            arrayLayer, mipLevel, width, height, xOffset, yOffset,
                                            srcOffset, unpackRowLength, height);
 
@@ -271,8 +276,42 @@ public class VulkanImage {
         transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
 
+    /**
+     * Moves the image to VK_IMAGE_LAYOUT_GENERAL once and keeps it there: every later layout
+     * transition on it becomes a no-op.
+     */
+    public void useFixedGeneralLayout() {
+        if (this.fixedLayout)
+            return;
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkCommandBuffer commandBuffer;
+            if (Renderer.getInstance().getBoundRenderPass() != null || !Renderer.isRecording()) {
+                commandBuffer = ImageUploadHelper.INSTANCE.getOrStartCommandBuffer().getHandle();
+            }
+            else {
+                commandBuffer = Renderer.getCommandBuffer();
+            }
+
+            transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_GENERAL);
+        }
+
+        this.fixedLayout = true;
+    }
+
+    public boolean hasFixedLayout() {
+        return this.fixedLayout;
+    }
+
+    /**
+     * Layout the image is in whenever a shader samples it.
+     */
+    public int getSampledLayout() {
+        return this.fixedLayout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
     public void readOnlyLayout() {
-        if (this.currentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        if (this.fixedLayout || this.currentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             return;
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -301,7 +340,7 @@ public class VulkanImage {
     }
 
     public static void transitionImageLayout(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image, int newLayout) {
-        if (image.currentLayout == newLayout) {
+        if (image.fixedLayout || image.currentLayout == newLayout) {
             return;
         }
 
@@ -382,6 +421,9 @@ public class VulkanImage {
 
     public static void transitionLayout(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image, int baseLevel, int oldLayout, int newLayout,
                                         int sourceStage, int srcAccessMask, int destinationStage, int dstAccessMask) {
+        if (image.fixedLayout) {
+            return;
+        }
 
         VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack);
         barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
@@ -445,7 +487,9 @@ public class VulkanImage {
     }
 
     public void setCurrentLayout(int currentLayout) {
-        this.currentLayout = currentLayout;
+        if (!this.fixedLayout) {
+            this.currentLayout = currentLayout;
+        }
     }
 
     public long getId() {

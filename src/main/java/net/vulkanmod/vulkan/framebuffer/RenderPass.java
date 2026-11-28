@@ -205,6 +205,14 @@ public class RenderPass {
                 }
             }
 
+            // Attachments in a fixed layout get no transition, so one barrier orders this pass's
+            // attachment writes and shader reads before everything recorded after it
+            boolean fixedColor = colorAttachmentInfo != null && framebuffer.getColorAttachment().hasFixedLayout();
+            boolean fixedDepth = depthAttachmentInfo != null && framebuffer.getDepthAttachment().hasFixedLayout();
+            if (fixedColor || fixedDepth) {
+                Renderer.memoryBarrier(commandBuffer);
+            }
+
         }
         else {
             vkCmdEndRenderPass(commandBuffer);
@@ -240,7 +248,8 @@ public class RenderPass {
             VkRenderingAttachmentInfo.Buffer colorAttachment = VkRenderingAttachmentInfo.calloc(1, stack);
             colorAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
             colorAttachment.imageView(framebuffer.getColorAttachmentView());
-            colorAttachment.imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            colorAttachment.imageLayout(framebuffer.getColorAttachment().hasFixedLayout()
+                                        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             colorAttachment.loadOp(beginInfo.resume ? VK_ATTACHMENT_LOAD_OP_LOAD : colorAttachmentInfo.loadOp);
             colorAttachment.storeOp(colorAttachmentInfo.storeOp);
             colorAttachment.clearValue(clearValues.get(0));
@@ -253,7 +262,8 @@ public class RenderPass {
             VkRenderingAttachmentInfo depthAttachment = VkRenderingAttachmentInfo.calloc(stack);
             depthAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
             depthAttachment.imageView(framebuffer.getDepthImageView());
-            depthAttachment.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            depthAttachment.imageLayout(framebuffer.getDepthAttachment().hasFixedLayout()
+                                        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             depthAttachment.loadOp(beginInfo.resume ? VK_ATTACHMENT_LOAD_OP_LOAD : depthAttachmentInfo.loadOp);
             depthAttachment.storeOp(depthAttachmentInfo.storeOp);
             depthAttachment.clearValue(clearValues.get(1));

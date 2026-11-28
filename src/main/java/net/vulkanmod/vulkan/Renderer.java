@@ -225,6 +225,22 @@ public class Renderer {
         this.preSubmitHooks.remove(hook);
     }
 
+    /**
+     * Full memory barrier: every command recorded before it, including in earlier submissions on
+     * the queue, finishes and its writes become visible before any command recorded after it.
+     */
+    public static void memoryBarrier(VkCommandBuffer commandBuffer) {
+        try (MemoryStack stack = stackPush()) {
+            VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
+            barrier.sType$Default();
+            barrier.srcAccessMask(VK_ACCESS_MEMORY_WRITE_BIT);
+            barrier.dstAccessMask(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+
+            vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, barrier, null, null);
+        }
+    }
+
     public void addFrameListener(FrameListener listener) {
         this.frameListeners.add(listener);
     }
@@ -322,6 +338,10 @@ public class Renderer {
         }
 
         endRenderPass(currentCmdBuffer);
+
+        // Orders this frame's work (e.g. the swapchain blit reading the main target) before the
+        // next frame's, whose first render pass may write the same images without a barrier
+        memoryBarrier(currentCmdBuffer);
 
         int result = vkEndCommandBuffer(currentCmdBuffer);
         if (result != VK_SUCCESS) {

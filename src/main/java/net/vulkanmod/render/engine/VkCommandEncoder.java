@@ -61,6 +61,8 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     private final ObjectArrayList<VulkanImage> batchImages = new ObjectArrayList<>();
     private final Long2ObjectOpenHashMap<LongArrayList> batchBufferWrites = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<IntArrayList> batchImageWrites = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<LongArrayList> batchBufferReads = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<IntArrayList> batchImageReads = new Long2ObjectOpenHashMap<>();
     private final Runnable preSubmitHook = this::flushTransfers;
 
     // Scratch buffers shared by the render passes of this encoder (passes never overlap)
@@ -210,7 +212,8 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     }
 
     private void clearColorImage(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image, Vector4fc clearColor) {
-        image.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        beginTransfer(stack, commandBuffer);
+        noteWholeImageWrite(stack, commandBuffer, image);
 
         VkClearColorValue clearValue = VkClearColorValue.calloc(stack);
         setClearColor(clearValue, clearColor);
@@ -222,13 +225,12 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         range.baseArrayLayer(0);
         range.layerCount(VK_REMAINING_ARRAY_LAYERS);
 
-        vkCmdClearColorImage(commandBuffer, image.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearValue, range);
-
-        image.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vkCmdClearColorImage(commandBuffer, image.getId(), image.getCurrentLayout(), clearValue, range);
     }
 
     private void clearDepthImage(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image, double clearDepth) {
-        image.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        beginTransfer(stack, commandBuffer);
+        noteWholeImageWrite(stack, commandBuffer, image);
 
         VkClearDepthStencilValue clearValue = VkClearDepthStencilValue.calloc(stack);
         clearValue.set((float) clearDepth, 0);
@@ -240,16 +242,13 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         range.baseArrayLayer(0);
         range.layerCount(VK_REMAINING_ARRAY_LAYERS);
 
-        vkCmdClearDepthStencilImage(commandBuffer, image.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearValue, range);
-
-        image.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vkCmdClearDepthStencilImage(commandBuffer, image.getId(), image.getCurrentLayout(), clearValue, range);
     }
 
     @Override
     public void clearColorTexture(GpuTexture colorTexture, Vector4fc clearColor) {
         checkNotInRenderPass();
         VkCommandBuffer commandBuffer = commandBuffer();
-        flushTransfers();
 
         try (MemoryStack stack = stackPush()) {
             clearColorImage(stack, commandBuffer, ((VkGpuTexture) colorTexture).getVulkanImage(), clearColor);
@@ -260,7 +259,6 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     public void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc clearColor, GpuTexture depthTexture, double clearDepth) {
         checkNotInRenderPass();
         VkCommandBuffer commandBuffer = commandBuffer();
-        flushTransfers();
 
         try (MemoryStack stack = stackPush()) {
             clearColorImage(stack, commandBuffer, ((VkGpuTexture) colorTexture).getVulkanImage(), clearColor);
@@ -306,7 +304,6 @@ public class VkCommandEncoder implements CommandEncoderBackend {
     public void clearDepthTexture(GpuTexture depthTexture, double clearDepth) {
         checkNotInRenderPass();
         VkCommandBuffer commandBuffer = commandBuffer();
-        flushTransfers();
 
         try (MemoryStack stack = stackPush()) {
             clearDepthImage(stack, commandBuffer, ((VkGpuTexture) depthTexture).getVulkanImage(), clearDepth);
@@ -371,14 +368,16 @@ public class VkCommandEncoder implements CommandEncoderBackend {
 
         this.batchBufferWrites.clear();
         this.batchImageWrites.clear();
+        this.batchBufferReads.clear();
+        this.batchImageReads.clear();
     }
 
     private static boolean overlaps(long start0, long end0, long start1, long end1) {
         return start0 < end1 && start1 < end0;
     }
 
-    private boolean bufferRangeWrittenInBatch(long bufferId, long offset, long size) {
-        LongArrayList ranges = this.batchBufferWrites.get(bufferId);
+    private static boolean rangeOverlapsAny(Long2ObjectOpenHashMap<LongArrayList> map, long bufferId, long offset, long size) {
+        LongArrayList ranges = map.get(bufferId);
         if (ranges == null) {
             return false;
         }
@@ -391,24 +390,34 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         return false;
     }
 
-    private void noteBufferRead(MemoryStack stack, VkCommandBuffer commandBuffer, long bufferId, long offset, long size) {
-        if (bufferRangeWrittenInBatch(bufferId, offset, size)) {
-            transferToTransferBarrier(stack, commandBuffer);
-        }
-    }
-
-    private void noteBufferWrite(MemoryStack stack, VkCommandBuffer commandBuffer, long bufferId, long offset, long size) {
-        if (bufferRangeWrittenInBatch(bufferId, offset, size)) {
-            transferToTransferBarrier(stack, commandBuffer);
-        }
-
-        LongArrayList ranges = this.batchBufferWrites.get(bufferId);
+    private static void addRange(Long2ObjectOpenHashMap<LongArrayList> map, long bufferId, long offset, long size) {
+        LongArrayList ranges = map.get(bufferId);
         if (ranges == null) {
             ranges = new LongArrayList();
-            this.batchBufferWrites.put(bufferId, ranges);
+            map.put(bufferId, ranges);
         }
         ranges.add(offset);
         ranges.add(offset + size);
+    }
+
+    /**
+     * A transfer read of a range written earlier in the batch (read after write) needs the
+     * earlier copies to finish first; the read is recorded so a later overlapping write
+     * (write after read) also gets a barrier.
+     */
+    private void noteBufferRead(MemoryStack stack, VkCommandBuffer commandBuffer, long bufferId, long offset, long size) {
+        if (rangeOverlapsAny(this.batchBufferWrites, bufferId, offset, size)) {
+            transferToTransferBarrier(stack, commandBuffer);
+        }
+        addRange(this.batchBufferReads, bufferId, offset, size);
+    }
+
+    private void noteBufferWrite(MemoryStack stack, VkCommandBuffer commandBuffer, long bufferId, long offset, long size) {
+        if (rangeOverlapsAny(this.batchBufferWrites, bufferId, offset, size)
+            || rangeOverlapsAny(this.batchBufferReads, bufferId, offset, size)) {
+            transferToTransferBarrier(stack, commandBuffer);
+        }
+        addRange(this.batchBufferWrites, bufferId, offset, size);
     }
 
     /**
@@ -417,30 +426,11 @@ public class VkCommandEncoder implements CommandEncoderBackend {
      */
     private void noteImageWrite(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image,
                                 int mipLevel, int layer, int x, int y, int width, int height) {
-        IntArrayList rects = this.batchImageWrites.get(image.getId());
-
-        if (rects != null) {
-            for (int i = 0; i < rects.size(); i += 6) {
-                if (rects.getInt(i) == mipLevel && rects.getInt(i + 1) == layer
-                    && overlaps(x, x + width, rects.getInt(i + 2), rects.getInt(i + 2) + rects.getInt(i + 4))
-                    && overlaps(y, y + height, rects.getInt(i + 3), rects.getInt(i + 3) + rects.getInt(i + 5))) {
-                    transferToTransferBarrier(stack, commandBuffer);
-                    rects = null;
-                    break;
-                }
-            }
+        if (imageRegionOverlapsAny(this.batchImageWrites, image, mipLevel, layer, x, y, width, height)
+            || imageRegionOverlapsAny(this.batchImageReads, image, mipLevel, layer, x, y, width, height)) {
+            transferToTransferBarrier(stack, commandBuffer);
         }
-
-        if (rects == null) {
-            rects = new IntArrayList();
-            this.batchImageWrites.put(image.getId(), rects);
-        }
-        rects.add(mipLevel);
-        rects.add(layer);
-        rects.add(x);
-        rects.add(y);
-        rects.add(width);
-        rects.add(height);
+        addImageRegion(this.batchImageWrites, image, mipLevel, layer, x, y, width, height);
 
         if (image.getCurrentLayout() != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
             image.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -448,6 +438,65 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         if (!this.batchImages.contains(image)) {
             this.batchImages.add(image);
         }
+    }
+
+    private static final int WHOLE_IMAGE = -1;
+    private static final int WHOLE_EXTENT = 1 << 20;
+
+    /**
+     * Whether a region overlaps one written earlier in the batch; mip level or layer
+     * {@link #WHOLE_IMAGE} matches every level or layer.
+     */
+    private static boolean imageRegionOverlapsAny(Long2ObjectOpenHashMap<IntArrayList> map, VulkanImage image,
+                                                  int mipLevel, int layer, int x, int y, int width, int height) {
+        IntArrayList rects = map.get(image.getId());
+        if (rects == null) {
+            return false;
+        }
+
+        for (int i = 0; i < rects.size(); i += 6) {
+            int rectMip = rects.getInt(i);
+            int rectLayer = rects.getInt(i + 1);
+
+            if ((rectMip == mipLevel || rectMip == WHOLE_IMAGE || mipLevel == WHOLE_IMAGE)
+                && (rectLayer == layer || rectLayer == WHOLE_IMAGE || layer == WHOLE_IMAGE)
+                && overlaps(x, x + width, rects.getInt(i + 2), rects.getInt(i + 2) + rects.getInt(i + 4))
+                && overlaps(y, y + height, rects.getInt(i + 3), rects.getInt(i + 3) + rects.getInt(i + 5))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void addImageRegion(Long2ObjectOpenHashMap<IntArrayList> map, VulkanImage image,
+                                       int mipLevel, int layer, int x, int y, int width, int height) {
+        IntArrayList rects = map.get(image.getId());
+        if (rects == null) {
+            rects = new IntArrayList();
+            map.put(image.getId(), rects);
+        }
+        rects.add(mipLevel);
+        rects.add(layer);
+        rects.add(x);
+        rects.add(y);
+        rects.add(width);
+        rects.add(height);
+    }
+
+    private void noteWholeImageWrite(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image) {
+        noteImageWrite(stack, commandBuffer, image, WHOLE_IMAGE, WHOLE_IMAGE, 0, 0, WHOLE_EXTENT, WHOLE_EXTENT);
+    }
+
+    /**
+     * Orders a transfer read of an image region after earlier writes to it in the same batch,
+     * and records it so a later overlapping write waits for it.
+     */
+    private void noteImageRead(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image,
+                               int mipLevel, int layer, int x, int y, int width, int height) {
+        if (imageRegionOverlapsAny(this.batchImageWrites, image, mipLevel, layer, x, y, width, height)) {
+            transferToTransferBarrier(stack, commandBuffer);
+        }
+        addImageRegion(this.batchImageReads, image, mipLevel, layer, x, y, width, height);
     }
 
     /**
@@ -501,6 +550,8 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         this.batchImages.clear();
         this.batchBufferWrites.clear();
         this.batchImageWrites.clear();
+        this.batchBufferReads.clear();
+        this.batchImageReads.clear();
         this.transferBatchOpen = false;
     }
 
@@ -567,7 +618,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
         region.imageOffset().set(x, y, 0);
         region.imageExtent().set(width, height, 1);
 
-        vkCmdCopyBufferToImage(commandBuffer, buffer, image.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+        vkCmdCopyBufferToImage(commandBuffer, buffer, image.getId(), image.getCurrentLayout(), region);
     }
 
     @Override
@@ -647,7 +698,7 @@ public class VkCommandEncoder implements CommandEncoderBackend {
             region.imageOffset().set(x, y, 0);
             region.imageExtent().set(width, height, 1);
 
-            vkCmdCopyImageToBuffer(commandBuffer, image.getId(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.getId(), region);
+            vkCmdCopyImageToBuffer(commandBuffer, image.getId(), image.getCurrentLayout(), buffer.getId(), region);
 
             image.transitionImageLayout(stack, commandBuffer, prevLayout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : prevLayout);
 
@@ -669,14 +720,18 @@ public class VkCommandEncoder implements CommandEncoderBackend {
                                      int sourceX, int sourceY, int width, int height) {
         checkNotInRenderPass();
         VkCommandBuffer commandBuffer = commandBuffer();
-        flushTransfers();
 
         VulkanImage srcImage = ((VkGpuTexture) source).getVulkanImage();
         VulkanImage dstImage = ((VkGpuTexture) destination).getVulkanImage();
 
+        if (!srcImage.hasFixedLayout() || !dstImage.hasFixedLayout()) {
+            throw new IllegalStateException("Texture copies expect backend textures in the general layout");
+        }
+
         try (MemoryStack stack = stackPush()) {
-            srcImage.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            dstImage.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            beginTransfer(stack, commandBuffer);
+            noteImageRead(stack, commandBuffer, srcImage, mipLevel, 0, sourceX, sourceY, width, height);
+            noteImageWrite(stack, commandBuffer, dstImage, mipLevel, 0, destX, destY, width, height);
 
             VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
             region.srcSubresource().aspectMask(srcImage.aspect).mipLevel(mipLevel).baseArrayLayer(0).layerCount(1);
@@ -685,11 +740,8 @@ public class VkCommandEncoder implements CommandEncoderBackend {
             region.dstOffset().set(destX, destY, 0);
             region.extent().set(width, height, 1);
 
-            vkCmdCopyImage(commandBuffer, srcImage.getId(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           dstImage.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
-
-            srcImage.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            dstImage.transitionImageLayout(stack, commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vkCmdCopyImage(commandBuffer, srcImage.getId(), srcImage.getCurrentLayout(),
+                           dstImage.getId(), dstImage.getCurrentLayout(), region);
         }
     }
 

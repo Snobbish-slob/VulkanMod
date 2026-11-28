@@ -21,6 +21,14 @@ public abstract class ImageUtil {
                                             long image, int arrayLayer,
                                             int mipLevel, int width, int height, int xOffset, int yOffset,
                                             int bufferOffset, int bufferRowLenght, int bufferImageHeight) {
+        copyBufferToImageCmd(stack, commandBuffer, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, arrayLayer,
+                             mipLevel, width, height, xOffset, yOffset, bufferOffset, bufferRowLenght, bufferImageHeight);
+    }
+
+    public static void copyBufferToImageCmd(MemoryStack stack, VkCommandBuffer commandBuffer, long buffer,
+                                            long image, int imageLayout, int arrayLayer,
+                                            int mipLevel, int width, int height, int xOffset, int yOffset,
+                                            int bufferOffset, int bufferRowLenght, int bufferImageHeight) {
         VkBufferImageCopy.Buffer region = VkBufferImageCopy.calloc(1, stack);
         region.bufferOffset(bufferOffset);
         region.bufferRowLength(bufferRowLenght);
@@ -32,7 +40,7 @@ public abstract class ImageUtil {
         region.imageOffset().set(xOffset, yOffset, 0);
         region.imageExtent(VkExtent3D.calloc(stack).set(width, height, 1));
 
-        vkCmdCopyBufferToImage(commandBuffer, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+        vkCmdCopyBufferToImage(commandBuffer, buffer, image, imageLayout, region);
     }
 
     public static void downloadTexture(VulkanImage image, long ptr) {

@@ -141,8 +141,8 @@ public class VkGpuDevice implements GpuDeviceBackend {
                                        .setViewType(cubemap ? VK10.VK_IMAGE_VIEW_TYPE_CUBE : VK10.VK_IMAGE_VIEW_TYPE_2D)
                                        .createVulkanImage();
 
-        // Textures rest in the shader read-only layout so they can be sampled without further transitions
-        image.readOnlyLayout();
+        // Backend textures stay in the general layout (see VulkanImage#useFixedGeneralLayout)
+        image.useFixedGeneralLayout();
 
         return new VkGpuTexture(label, usage, format, width, height, depthOrLayers, mipLevels, image, true);
     }

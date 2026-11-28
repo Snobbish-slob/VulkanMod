@@ -425,7 +425,7 @@ public class VkRenderPass implements RenderPassBackend {
                     VkDescriptorImageInfo.Buffer imageInfo = VkDescriptorImageInfo.calloc(1, stack);
                     imageInfo.imageView(view.getImageView());
                     imageInfo.sampler(sampler.getId());
-                    imageInfo.imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    imageInfo.imageLayout(view.getVulkanImage().getSampledLayout());
                     write.pImageInfo(imageInfo);
                 }
                 case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER -> {

@@ -197,7 +197,7 @@ public class DescriptorSets {
 
             long view = imageDescriptor.getImageView(image);
             long sampler = image.getSampler();
-            int layout = imageDescriptor.getLayout();
+            int layout = imageDescriptor.isReadOnlyLayout ? image.getSampledLayout() : imageDescriptor.getLayout();
 
             if (imageDescriptor.isReadOnlyLayout)
                 image.readOnlyLayout();
